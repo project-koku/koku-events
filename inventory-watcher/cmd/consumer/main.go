@@ -268,7 +268,7 @@ func main() {
 			Addr:           cfg.IngestListenAddr,
 			Handler:        metrics.RequestLogger(logger, metrics.HTTPMiddleware(panicRecovery(logger, auth.Wrap(mux)))),
 			ReadTimeout:    10 * time.Second,
-			WriteTimeout:   60 * time.Second,
+			WriteTimeout:   180 * time.Second,
 			MaxHeaderBytes: 1 << 20,
 		}
 		g.Go(func() error {
