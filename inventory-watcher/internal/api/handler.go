@@ -441,13 +441,7 @@ func (h *APIHandler) processEvents(ctx context.Context, events []cloudEventInter
 			return &eventValidationError{message: "authenticated identity has no organization"}
 		}
 		for _, ce := range events {
-			_, _, eventTenant := classifyEvent(ce)
-			if eventTenant == "" && h.customMetrics != nil && h.customMetrics.HasEventType(ce.Type) {
-				var dataMap map[string]interface{}
-				if err := json.Unmarshal(ce.Data, &dataMap); err == nil {
-					_, _, eventTenant = h.customMetrics.ClassifyEvent(ce.Type, dataMap)
-				}
-			}
+			_, _, eventTenant := h.resolveEventIdentity(ce)
 			if eventTenant == "" || eventTenant != ident.OrgID {
 				return &eventValidationError{message: fmt.Sprintf("event tenant %q does not match authenticated identity %q", eventTenant, ident.OrgID)}
 			}
@@ -598,13 +592,7 @@ func (h *APIHandler) validateCloudEvent(ce cloudEventInternal) error {
 		return nil
 	}
 
-	resourceType, resourceID, tenantID := classifyEvent(ce)
-	if (resourceID == "" || tenantID == "") && h.customMetrics != nil && h.customMetrics.HasEventType(ce.Type) {
-		var dataMap map[string]interface{}
-		if err := json.Unmarshal(ce.Data, &dataMap); err == nil {
-			resourceType, resourceID, tenantID = h.customMetrics.ClassifyEvent(ce.Type, dataMap)
-		}
-	}
+	resourceType, resourceID, tenantID := h.resolveEventIdentity(ce)
 	if resourceType == "" || resourceID == "" || tenantID == "" {
 		return &eventValidationError{message: "event data must include resource_id and tenant_id"}
 	}
@@ -663,13 +651,7 @@ func isOSACIntervalHeartbeat(ce cloudEventInternal) bool {
 }
 
 func (h *APIHandler) processEvent(ctx context.Context, ce cloudEventInternal) error {
-	resourceType, resourceID, tenantID := classifyEvent(ce)
-	if (resourceID == "" || tenantID == "") && h.customMetrics != nil && h.customMetrics.HasEventType(ce.Type) {
-		var dataMap map[string]interface{}
-		if err := json.Unmarshal(ce.Data, &dataMap); err == nil {
-			resourceType, resourceID, tenantID = h.customMetrics.ClassifyEvent(ce.Type, dataMap)
-		}
-	}
+	resourceType, resourceID, tenantID := h.resolveEventIdentity(ce)
 	rawJSON := []byte(ce.rawPayload)
 	if len(rawJSON) == 0 {
 		var err error
@@ -711,6 +693,21 @@ func isOSACv1EventType(t string) bool {
 		return true
 	}
 	return false
+}
+
+// resolveEventIdentity returns the event's (resourceType, resourceID, tenantID)
+// using the same precedence rules across authorization, validation, and
+// persistence so the tenant authorized in processEvents always matches the
+// tenant stored by processEvent.
+func (h *APIHandler) resolveEventIdentity(ce cloudEventInternal) (resourceType, resourceID, tenantID string) {
+	resourceType, resourceID, tenantID = classifyEvent(ce)
+	if (resourceID == "" || tenantID == "") && h.customMetrics != nil && h.customMetrics.HasEventType(ce.Type) {
+		var dataMap map[string]interface{}
+		if err := json.Unmarshal(ce.Data, &dataMap); err == nil {
+			resourceType, resourceID, tenantID = h.customMetrics.ClassifyEvent(ce.Type, dataMap)
+		}
+	}
+	return resourceType, resourceID, tenantID
 }
 
 func classifyEvent(ce cloudEventInternal) (resourceType, resourceID, tenantID string) {

@@ -8,10 +8,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/osac-project/cost-event-consumer/internal/authn"
+	"github.com/osac-project/cost-event-consumer/internal/custommetrics"
 )
 
 func TestValidateCloudEventAcceptsCanonicalOSACv1(t *testing.T) {
@@ -476,6 +479,58 @@ func TestProcessEvents_TenantIsolation(t *testing.T) {
 	errPlatform := h.processEvents(ctxPlatformAdmin, []cloudEventInternal{eventTenant1})
 	if errPlatform != nil {
 		t.Fatalf("expected nil error for platform admin, got %v", errPlatform)
+	}
+}
+
+// TestProcessEvents_CustomMetricTenantMismatchRejected ensures authorization uses
+// the same custom-metric tenant resolution as validation/persistence so a caller
+// cannot spoof ce.Subject to bypass tenant isolation for a mapped custom event.
+func TestProcessEvents_CustomMetricTenantMismatchRejected(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "custom-metrics.json")
+	cfgJSON := `{
+		"custom_metrics": [{
+			"event_type": "custom.gpu.usage",
+			"resource_type": "gpu",
+			"resource_id_field": "gpu_id",
+			"tenant_id_field": "billing_org",
+			"meters": [{"meter_name": "gpu_seconds", "value_field": "gpu_seconds", "unit": "seconds"}]
+		}]
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatalf("write custom metrics config: %v", err)
+	}
+	reg, err := custommetrics.LoadFromFile(cfgPath, slog.Default())
+	if err != nil {
+		t.Fatalf("load custom metrics: %v", err)
+	}
+
+	h := &APIHandler{customMetrics: reg, logger: slog.Default()}
+	ctxOrgA := authn.WithIdentity(context.Background(), &authn.Identity{
+		OrgID:    "org-a",
+		Username: "user-a",
+	})
+
+	spoofed := cloudEventInternal{
+		SpecVersion: "1.0", ID: "custom-spoof-1", Source: "custom-emitter", Type: "custom.gpu.usage",
+		Subject: "org-a", Time: time.Now().UTC(),
+		Data: json.RawMessage(`{"gpu_id":"gpu-1","billing_org":"org-b","gpu_seconds":60}`),
+	}
+	err = h.processEvents(ctxOrgA, []cloudEventInternal{spoofed})
+	if err == nil {
+		t.Fatal("expected spoofed custom event targeting org-b to be rejected for org-a caller, got nil")
+	}
+	var valErr *eventValidationError
+	if !errors.As(err, &valErr) {
+		t.Fatalf("expected *eventValidationError, got %T: %v", err, err)
+	}
+
+	matching := cloudEventInternal{
+		SpecVersion: "1.0", ID: "custom-ok-1", Source: "custom-emitter", Type: "custom.gpu.usage",
+		Subject: "org-a", Time: time.Now().UTC(),
+		Data: json.RawMessage(`{"gpu_id":"gpu-1","billing_org":"org-a","gpu_seconds":60}`),
+	}
+	if err := h.processEvents(ctxOrgA, []cloudEventInternal{matching}); err != nil {
+		t.Fatalf("expected matching custom event for org-a to succeed, got %v", err)
 	}
 }
 
