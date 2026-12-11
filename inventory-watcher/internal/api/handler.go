@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 
+	"github.com/osac-project/cost-event-consumer/internal/authn"
 	"github.com/osac-project/cost-event-consumer/internal/billing"
 	"github.com/osac-project/cost-event-consumer/internal/config"
 	"github.com/osac-project/cost-event-consumer/internal/custommetrics"
@@ -433,11 +434,28 @@ func writeEventError(w http.ResponseWriter, err error) {
 	}
 }
 
+// processEvents validates tenant isolation, CloudEvent schema, and persists a batch of events.
 func (h *APIHandler) processEvents(ctx context.Context, events []cloudEventInternal) error {
+	if ident, ok := authn.IdentityFromContext(ctx); ok && !ident.IsPlatformAdmin {
+		if ident.OrgID == "" {
+			return &eventValidationError{message: "authenticated identity has no organization"}
+		}
+		for _, ce := range events {
+			_, _, eventTenant := h.resolveEventIdentity(ce)
+			if eventTenant == "" || eventTenant != ident.OrgID {
+				return &eventValidationError{message: fmt.Sprintf("event tenant %q does not match authenticated identity %q", eventTenant, ident.OrgID)}
+			}
+		}
+	}
+
 	for _, ce := range events {
 		if err := h.validateCloudEvent(ce); err != nil {
 			return err
 		}
+	}
+
+	if h.store == nil {
+		return nil
 	}
 
 	if err := h.store.InTransaction(ctx, func(txStore *inventory.Store) error {
@@ -574,13 +592,7 @@ func (h *APIHandler) validateCloudEvent(ce cloudEventInternal) error {
 		return nil
 	}
 
-	resourceType, resourceID, tenantID := classifyEvent(ce)
-	if (resourceID == "" || tenantID == "") && h.customMetrics != nil && h.customMetrics.HasEventType(ce.Type) {
-		var dataMap map[string]interface{}
-		if err := json.Unmarshal(ce.Data, &dataMap); err == nil {
-			resourceType, resourceID, tenantID = h.customMetrics.ClassifyEvent(ce.Type, dataMap)
-		}
-	}
+	resourceType, resourceID, tenantID := h.resolveEventIdentity(ce)
 	if resourceType == "" || resourceID == "" || tenantID == "" {
 		return &eventValidationError{message: "event data must include resource_id and tenant_id"}
 	}
@@ -639,13 +651,7 @@ func isOSACIntervalHeartbeat(ce cloudEventInternal) bool {
 }
 
 func (h *APIHandler) processEvent(ctx context.Context, ce cloudEventInternal) error {
-	resourceType, resourceID, tenantID := classifyEvent(ce)
-	if (resourceID == "" || tenantID == "") && h.customMetrics != nil && h.customMetrics.HasEventType(ce.Type) {
-		var dataMap map[string]interface{}
-		if err := json.Unmarshal(ce.Data, &dataMap); err == nil {
-			resourceType, resourceID, tenantID = h.customMetrics.ClassifyEvent(ce.Type, dataMap)
-		}
-	}
+	resourceType, resourceID, tenantID := h.resolveEventIdentity(ce)
 	rawJSON := []byte(ce.rawPayload)
 	if len(rawJSON) == 0 {
 		var err error
@@ -687,6 +693,21 @@ func isOSACv1EventType(t string) bool {
 		return true
 	}
 	return false
+}
+
+// resolveEventIdentity returns the event's (resourceType, resourceID, tenantID)
+// using the same precedence rules across authorization, validation, and
+// persistence so the tenant authorized in processEvents always matches the
+// tenant stored by processEvent.
+func (h *APIHandler) resolveEventIdentity(ce cloudEventInternal) (resourceType, resourceID, tenantID string) {
+	resourceType, resourceID, tenantID = classifyEvent(ce)
+	if (resourceID == "" || tenantID == "") && h.customMetrics != nil && h.customMetrics.HasEventType(ce.Type) {
+		var dataMap map[string]interface{}
+		if err := json.Unmarshal(ce.Data, &dataMap); err == nil {
+			resourceType, resourceID, tenantID = h.customMetrics.ClassifyEvent(ce.Type, dataMap)
+		}
+	}
+	return resourceType, resourceID, tenantID
 }
 
 func classifyEvent(ce cloudEventInternal) (resourceType, resourceID, tenantID string) {
@@ -1143,6 +1164,19 @@ func (h *APIHandler) GetCatalog(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, "failed to list catalog items", http.StatusInternalServerError)
 		return
 	}
+	if ident, ok := authn.IdentityFromContext(r.Context()); ok && !ident.IsPlatformAdmin {
+		if ident.OrgID == "" {
+			writeErrorJSON(w, "forbidden: identity has no organization", http.StatusForbidden)
+			return
+		}
+		filtered := make([]inventory.CatalogItemRecord, 0, len(catalogItems))
+		for _, item := range catalogItems {
+			if item.Tenant == "" || item.Tenant == ident.OrgID {
+				filtered = append(filtered, item)
+			}
+		}
+		catalogItems = filtered
+	}
 	if catalogItems == nil {
 		catalogItems = []inventory.CatalogItemRecord{}
 	}
@@ -1174,6 +1208,10 @@ func (h *APIHandler) ListRates(w http.ResponseWriter, r *http.Request, params Li
 	var tenantID string
 	if params.TenantId != nil {
 		tenantID = *params.TenantId
+	}
+	if err := enforceTenant(r.Context(), &tenantID); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
 	}
 
 	rates, err := h.store.ListRates(r.Context(), tenantID)
@@ -1226,6 +1264,10 @@ func (h *APIHandler) ListRates(w http.ResponseWriter, r *http.Request, params Li
 
 // CreateRate implements ServerInterface.
 func (h *APIHandler) CreateRate(w http.ResponseWriter, r *http.Request) {
+	if err := requirePlatformAdmin(r.Context()); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
 
 	var req CreateRateRequest
@@ -1365,6 +1407,10 @@ func (h *APIHandler) CreateRate(w http.ResponseWriter, r *http.Request) {
 
 // DeleteRate implements ServerInterface.
 func (h *APIHandler) DeleteRate(w http.ResponseWriter, r *http.Request, id int64) {
+	if err := requirePlatformAdmin(r.Context()); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	found, err := h.store.DeleteRate(r.Context(), id)
 	if err != nil {
 		h.logger.Error("delete rate failed", "id", id, "error", err)
@@ -1391,6 +1437,11 @@ func (h *APIHandler) CreateQuota(w http.ResponseWriter, r *http.Request) {
 	var q inventory.QuotaRecord
 	if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
 		writeErrorJSON(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if err := enforceTenant(r.Context(), &q.TenantID); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
 		return
 	}
 
@@ -1442,6 +1493,10 @@ func (h *APIHandler) ListQuotas(w http.ResponseWriter, r *http.Request, params L
 	var tenantID string
 	if params.TenantId != nil {
 		tenantID = *params.TenantId
+	}
+	if err := enforceTenant(r.Context(), &tenantID); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
 	}
 	withStatus := params.Status != nil && *params.Status == True
 
@@ -1508,6 +1563,22 @@ func (h *APIHandler) ListQuotas(w http.ResponseWriter, r *http.Request, params L
 func (h *APIHandler) DeleteQuota(w http.ResponseWriter, r *http.Request, id int64) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
+	if ident, ok := authn.IdentityFromContext(r.Context()); ok && !ident.IsPlatformAdmin {
+		if ident.OrgID == "" {
+			writeErrorJSON(w, "forbidden: identity has no organization", http.StatusForbidden)
+			return
+		}
+		existing, err := h.store.GetQuota(r.Context(), id)
+		if err != nil {
+			writeErrorJSON(w, "quota not found", http.StatusNotFound)
+			return
+		}
+		if existing.TenantID != ident.OrgID {
+			writeErrorJSON(w, "forbidden: tenant mismatch", http.StatusForbidden)
+			return
+		}
+	}
+
 	if err := h.store.SoftDeleteQuota(r.Context(), id); err != nil {
 		writeErrorJSON(w, err.Error(), http.StatusNotFound)
 		return
@@ -1525,6 +1596,22 @@ func (h *APIHandler) UpdateQuota(w http.ResponseWriter, r *http.Request, id int6
 	if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
 		writeErrorJSON(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 		return
+	}
+
+	if ident, ok := authn.IdentityFromContext(r.Context()); ok && !ident.IsPlatformAdmin {
+		if ident.OrgID == "" {
+			writeErrorJSON(w, "forbidden: identity has no organization", http.StatusForbidden)
+			return
+		}
+		existing, err := h.store.GetQuota(r.Context(), id)
+		if err != nil {
+			writeErrorJSON(w, "quota not found", http.StatusNotFound)
+			return
+		}
+		if existing.TenantID != ident.OrgID || (q.TenantID != "" && q.TenantID != ident.OrgID) {
+			writeErrorJSON(w, "forbidden: tenant mismatch", http.StatusForbidden)
+			return
+		}
 	}
 
 	if q.Period != "" {
@@ -1562,6 +1649,10 @@ func (h *APIHandler) GetQuotaStatus(w http.ResponseWriter, r *http.Request, tena
 	}
 	if len(tenantID) > maxIDLength {
 		writeErrorJSON(w, "tenant_id exceeds maximum length", http.StatusBadRequest)
+		return
+	}
+	if err := enforceTenant(r.Context(), &tenantID); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
 		return
 	}
 
@@ -1696,6 +1787,10 @@ func (h *APIHandler) CreateWallet(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if err := enforceTenant(r.Context(), &req.TenantID); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	if req.TenantID == "" {
 		writeErrorJSON(w, "tenant_id is required", http.StatusBadRequest)
 		return
@@ -1744,6 +1839,11 @@ func (h *APIHandler) GetWalletStatus(w http.ResponseWriter, r *http.Request, id 
 		writeErrorJSON(w, "wallet not found", http.StatusNotFound)
 		return
 	}
+	walletTenant := wallet.TenantID
+	if err := enforceTenant(ctx, &walletTenant); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 
 	remainingPct := 0.0
 	if !wallet.ReferenceBalance.IsZero() {
@@ -1783,6 +1883,11 @@ func (h *APIHandler) TopUpWallet(w http.ResponseWriter, r *http.Request, id stri
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
 
+	if status, err := h.enforceWalletTenant(r.Context(), id); err != nil {
+		writeErrorJSON(w, err.Error(), status)
+		return
+	}
+
 	var req struct {
 		Amount      decimal.Decimal `json:"amount"`
 		Currency    string          `json:"currency"`
@@ -1812,6 +1917,11 @@ func (h *APIHandler) TopUpWallet(w http.ResponseWriter, r *http.Request, id stri
 func (h *APIHandler) AdjustWallet(w http.ResponseWriter, r *http.Request, id string) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+
+	if status, err := h.enforceWalletTenant(r.Context(), id); err != nil {
+		writeErrorJSON(w, err.Error(), status)
+		return
+	}
 
 	var req struct {
 		Amount      decimal.Decimal `json:"amount"`
@@ -1845,6 +1955,11 @@ func (h *APIHandler) AdjustWallet(w http.ResponseWriter, r *http.Request, id str
 // GetWalletLedger implements ServerInterface.
 func (h *APIHandler) GetWalletLedger(w http.ResponseWriter, r *http.Request, id string, params GetWalletLedgerParams) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	if status, err := h.enforceWalletTenant(r.Context(), id); err != nil {
+		writeErrorJSON(w, err.Error(), status)
+		return
+	}
 
 	limit := 100
 	if params.Limit != nil && *params.Limit > 0 {
@@ -1926,6 +2041,34 @@ type costBreakdownMeta struct {
 	Filters map[string]string `json:"filters"`
 }
 
+// enforceTenant checks whether the request is allowed to access targetTenant.
+// If an authenticated identity is present:
+//   - If identity is a platform administrator (IsPlatformAdmin), any targetTenant is allowed (including cross-tenant/all).
+//   - Otherwise (regular users and organization administrators, who are scoped to their own OrgID):
+//     - If identity.OrgID is empty, it returns a forbidden error.
+//     - If targetTenant is non-empty and does not match identity.OrgID, it returns a forbidden error.
+//     - If targetTenant is empty, it populates targetTenant with identity.OrgID.
+// If no identity is present in context (dev/unauthenticated mode), it returns nil.
+func enforceTenant(ctx context.Context, targetTenant *string) error {
+	id, ok := authn.IdentityFromContext(ctx)
+	if !ok {
+		return nil
+	}
+	if id.IsPlatformAdmin {
+		return nil
+	}
+	if id.OrgID == "" {
+		return fmt.Errorf("forbidden: identity has no organization")
+	}
+	if *targetTenant != "" && *targetTenant != id.OrgID {
+		return fmt.Errorf("forbidden: tenant mismatch")
+	}
+	if *targetTenant == "" {
+		*targetTenant = id.OrgID
+	}
+	return nil
+}
+
 // GetCostReport implements ServerInterface.
 func (h *APIHandler) GetCostReport(w http.ResponseWriter, r *http.Request, params GetCostReportParams) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -1933,6 +2076,10 @@ func (h *APIHandler) GetCostReport(w http.ResponseWriter, r *http.Request, param
 	var tenantID, resourceType string
 	if params.TenantId != nil {
 		tenantID = *params.TenantId
+	}
+	if err := enforceTenant(r.Context(), &tenantID); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
 	}
 	if params.ResourceType != nil {
 		resourceType = *params.ResourceType
@@ -2066,6 +2213,10 @@ func (h *APIHandler) GetCostBreakdown(w http.ResponseWriter, r *http.Request, pa
 	if params.TenantId != nil {
 		tenantID = *params.TenantId
 	}
+	if err := enforceTenant(r.Context(), &tenantID); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	if params.ResourceType != nil {
 		resourceType = *params.ResourceType
 	}
@@ -2158,6 +2309,10 @@ func (h *APIHandler) GetCostBreakdown(w http.ResponseWriter, r *http.Request, pa
 // GetPipelineSummary implements ServerInterface.
 func (h *APIHandler) GetPipelineSummary(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if err := requirePlatformAdmin(r.Context()); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 
 	ctx := r.Context()
 	summary, err := h.store.PipelineSummary(ctx)
@@ -2177,6 +2332,11 @@ func (h *APIHandler) GetPipelineSummary(w http.ResponseWriter, r *http.Request) 
 // GetEntitlementValue implements ServerInterface.
 func (h *APIHandler) GetEntitlementValue(w http.ResponseWriter, r *http.Request, customerID string, featureKey string, params GetEntitlementValueParams) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	if err := enforceTenant(r.Context(), &customerID); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 
 	_ = featureKey // available for future feature-scoped quotas
 
@@ -2235,6 +2395,10 @@ func (h *APIHandler) GetEntitlementValue(w http.ResponseWriter, r *http.Request,
 // GetDebugConfig implements ServerInterface.
 func (h *APIHandler) GetDebugConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if err := requirePlatformAdmin(r.Context()); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	if h.cfg == nil {
 		writeJSON(w, map[string]string{"error": "config not available"})
 		return
@@ -2244,6 +2408,10 @@ func (h *APIHandler) GetDebugConfig(w http.ResponseWriter, r *http.Request) {
 
 // TriggerReconcile implements ServerInterface.
 func (h *APIHandler) TriggerReconcile(w http.ResponseWriter, r *http.Request) {
+	if err := requirePlatformAdmin(r.Context()); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	if h.reconciler == nil {
 		writeErrorJSON(w, "reconciler not configured", http.StatusServiceUnavailable)
 		return
@@ -2252,9 +2420,10 @@ func (h *APIHandler) TriggerReconcile(w http.ResponseWriter, r *http.Request) {
 		writeErrorJSON(w, "reconciliation already in progress", http.StatusTooManyRequests)
 		return
 	}
+	bgCtx := context.WithoutCancel(r.Context())
 	go func() {
 		defer h.reconciling.Store(false)
-		h.reconciler.ReconcileAll(context.Background())
+		h.reconciler.ReconcileAll(bgCtx)
 	}()
 	w.WriteHeader(http.StatusAccepted)
 	writeJSON(w, map[string]string{"status": "reconciliation triggered"})
@@ -2353,6 +2522,10 @@ func (h *APIHandler) GetRule(w http.ResponseWriter, r *http.Request, name string
 
 // CreateOrUpdateRule upserts a GoRules decision model in the database.
 func (h *APIHandler) CreateOrUpdateRule(w http.ResponseWriter, r *http.Request) {
+	if err := requirePlatformAdmin(r.Context()); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
 	var req UpsertRuleRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -2392,6 +2565,10 @@ func (h *APIHandler) CreateOrUpdateRule(w http.ResponseWriter, r *http.Request) 
 
 // DeleteRule deletes a GoRules decision model by name.
 func (h *APIHandler) DeleteRule(w http.ResponseWriter, r *http.Request, name string) {
+	if err := requirePlatformAdmin(r.Context()); err != nil {
+		writeErrorJSON(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	if name == "" {
 		name = r.PathValue("name")
 	}
